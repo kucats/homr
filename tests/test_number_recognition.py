@@ -1,6 +1,10 @@
 # ruff: noqa: S101
 
+import io
+import os
 import unittest
+from collections.abc import Sequence
+from contextlib import redirect_stderr
 from unittest import mock
 
 import cv2
@@ -58,6 +62,7 @@ def _reader(reading: Reading) -> mock.Mock:
     return reader
 
 
+@mock.patch.dict(os.environ, HOMR_MULTIREST_RECOVERY="")
 class TestNumberRecognition(unittest.TestCase):
     def test_staff_lines(self) -> None:
         lines = staff_lines(_staff([]), 256)
@@ -155,3 +160,170 @@ class TestNumberRecognition(unittest.TestCase):
 
         self.assertEqual(read([200, 700])[1], "rest_5m")
         self.assertEqual(read([200, 300])[1:4:2], ["rest_1", "rest_1"])
+
+
+class TestMultirestRecovery(unittest.TestCase):
+    def read(
+        self,
+        switches: str | None,
+        symbols: list[EncodedSymbol],
+        counts: Sequence[tuple[int | None, float]],
+        barlines: tuple[int, ...] = (),
+    ) -> list[str]:
+        # Consume one scripted result per actual crop, regardless of batching.
+        results = iter(Reading(None, None, count, 0.0, p) for count, p in counts)
+        reader = mock.Mock()
+
+        def read_crops(crops: list[np.ndarray]) -> list[Reading]:
+            return [next(results) for _ in crops]
+
+        reader.read.side_effect = read_crops
+        log = io.StringIO()
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch("homr.number_recognition._get_reader", return_value=reader),
+            mock.patch("homr.number_recognition.crop_at", wraps=crop_at) as crop,
+            redirect_stderr(log),
+        ):
+            if switches is None:
+                os.environ.pop("HOMR_MULTIREST_RECOVERY", None)
+            else:
+                os.environ["HOMR_MULTIREST_RECOVERY"] = switches
+            output = read_numbers(_staff_image(list(barlines)), symbols, _staff(list(barlines)))
+        # Transplant crops are submitted in their own batch.
+        self.centers = [(call.args[1], call.args[2].top) for call in crop.call_args_list]
+        self.logs = [line for line in log.getvalue().splitlines() if "multirest-candidate" in line]
+        return [s.rhythm for s in output]
+
+    def test_empty_and_unset_keep_the_one_bar_fallback(self) -> None:
+        for switches in (None, ""):
+            with self.subTest(switches=switches):
+                result = self.read(switches, _symbols("rest_2m"), [(20, 0.59)])
+                self.assertEqual(result, ["measureRest"])
+                self.assertEqual(len(self.centers), 1)
+                self.assertEqual(self.logs, [])
+
+    def test_vertical_crops_try_both_directions_and_take_the_best_count(self) -> None:
+        for down, up, expected in ((0.90, 0.65, 27), (0.60, 0.85, 14)):
+            with self.subTest(down=down, up=up):
+                counts = [(None, 0.99), (27, down), (14, up)]
+                result = self.read("crops", _symbols("rest_2m"), counts)
+                self.assertEqual(result, [f"rest_{expected}m"])
+                x = self.centers[0][0]
+                self.assertEqual(self.centers[:3], [(x, 100), (x, 172), (x, 76)])
+                self.assertEqual(len(self.logs), 1)
+                for count, probability in counts:
+                    self.assertIn(f"count={count}, probability={probability}", self.logs[0])
+                for center in self.centers:
+                    self.assertIn(f"center={center}", self.logs[0])
+
+    def test_only_candidates_below_the_standard_threshold_are_retried(self) -> None:
+        symbols = _symbols("rest_2m barline rest_2m")
+        counts = [(8, 0.60), (2, 0.36), (12, 0.81), (None, 0.98)]
+        result = self.read("crops,restx,prior", symbols, counts, (500,))
+        self.assertEqual(result, ["rest_8m", "barline", "rest_12m"])
+        self.assertEqual(len(self.logs), 2)
+        self.assertIn("decision=rest_12m (down)", self.logs[1])
+
+    def test_prior_only_lowers_threshold_for_a_transformer_multirest(self) -> None:
+        symbols = _symbols("rest_2m barline rest_1 barline rest_2m")
+        result = self.read("prior", symbols, [(24, 0.35), (24, 0.59), (20, 0.349)], (300, 600))
+        self.assertEqual(result, ["rest_24m", "barline", "rest_1", "barline", "measureRest"])
+        self.assertEqual(len(self.logs), 3)
+        self.assertIn("decision=rest_24m (center)", self.logs[0])
+
+    def test_restx_reads_shared_bounds_at_each_rests_own_x(self) -> None:
+        symbols = _symbols("rest_2m barline rest_2m")
+        symbols[0].coordinates = (200.0, 120.0)
+        symbols[2].coordinates = (350.0, 120.0)
+        result = self.read("restx", symbols, [(8, 0.8), (9, 0.8)])
+        self.assertEqual(result, ["rest_8m", "barline", "rest_9m"])
+        self.assertEqual(self.centers, [(200, 100), (350, 100)])
+
+    def test_restx_keeps_the_measure_centers_that_main_reads(self) -> None:
+        # The clef moves the first measure's content start, so the content bounds are unique
+        # and main reads both rests at their measure centres. restx must not replace those
+        # reads: on a real page the own-x crop missed a count that the centre crop read.
+        for switches in ("", "restx"):
+            with self.subTest(switches=switches):
+                symbols = _symbols("clef_G2 rest_2m barline rest_2m")
+                for symbol, x in zip(
+                    (symbols[0], symbols[1], symbols[3]), (100, 200, 350), strict=True
+                ):
+                    symbol.coordinates = (x, 120)
+                self.read(switches, symbols, [(2, 0.8), (4, 0.9)])
+                self.assertGreater(self.centers[0][0], self.centers[1][0])
+                self.assertGreater(self.centers[1][0], 350)
+
+    def test_restx_missing_bounds_requires_a_usable_rest_coordinate(self) -> None:
+        # x=20 is in the staff image margin, outside all detected measure intervals.
+        for x in (20.0, None, float("nan"), float("inf"), -20.0):
+            with self.subTest(x=x):
+                symbols = _symbols("rest_2m barline note_4")
+                if x is not None:
+                    symbols[0].coordinates = (x, 120.0)
+                counts = [(20, 0.7)] if x == 20 else []
+                result = self.read("restx", symbols, counts)
+                self.assertEqual(result[0], "rest_20m" if counts else "measureRest")
+                self.assertEqual(self.centers, [(20, 100)] if counts else [])
+                self.assertIn("bounds=None unique=False", self.logs[0])
+
+    def test_numbered_played_figures_are_never_cropped(self) -> None:
+        symbols = _symbols("rest_2m note_4 chord note_4 barline " + "note_8 barline " * 12)
+        original = [s.rhythm for s in symbols]
+        result = self.read("crops,restx,prior", symbols, [])
+        self.assertEqual(result, original)
+        self.assertEqual(self.centers, [])
+        self.assertEqual(self.logs, [])
+
+    def test_overlapping_equal_counts_can_belong_to_distinct_measures(self) -> None:
+        # Two narrow barline intervals have centers less than one crop width apart.
+        symbols = _symbols("note_4 barline rest_2m barline rest_2m barline note_4")
+        result = self.read("crops,restx,prior", symbols, [(7, 0.8), (7, 0.8)], (400, 450, 500))
+        self.assertEqual(self.centers, [(425, 100), (475, 100)])
+        self.assertEqual(
+            result, ["note_4", "barline", "rest_7m", "barline", "rest_7m", "barline", "note_4"]
+        )
+
+    def test_without_a_reader_candidates_are_logged_and_tokens_preserved(self) -> None:
+        symbols = _symbols("timeSignature/4 rest_2m barline rest_1")
+        original = [s.rhythm for s in symbols]
+        symbols[0].coordinates = (100, 124)
+        log = io.StringIO()
+        with (
+            mock.patch("homr.number_recognition._get_reader", return_value=None),
+            redirect_stderr(log),
+        ):
+            output = read_numbers(_staff_image([500]), symbols, _staff([500]))
+        self.assertEqual([s.rhythm for s in output], original)
+        self.assertEqual(log.getvalue(), "")
+
+    def test_prior_accepts_one_weak_read_and_requires_count_at_least_two(self) -> None:
+        result = self.read("prior", _symbols("rest_2m"), [(24, 0.4)])
+        self.assertEqual(result, ["rest_24m"])
+        for count in (0, 1):
+            with self.subTest(count=count):
+                result = self.read("prior", _symbols("rest_2m"), [(count, 0.59)])
+                self.assertEqual(result, ["measureRest"])
+
+    def test_shifted_large_count_requires_agreement_but_center_is_allowed(self) -> None:
+        rejected = self.read("crops", _symbols("rest_2m"), [(None, 0.99), (57, 0.95), (None, 0.1)])
+        self.assertEqual(rejected, ["measureRest"])
+        accepted = self.read("crops", _symbols("rest_2m"), [(None, 0.99), (57, 0.95), (57, 0.8)])
+        self.assertEqual(accepted, ["rest_57m"])
+        center = self.read("crops", _symbols("rest_2m"), [(40, 0.95)])
+        self.assertEqual(center, ["rest_40m"])
+
+    def test_filtering_rejects_invalid_winner_then_selects_next_valid_crop(self) -> None:
+        result = self.read("crops", _symbols("rest_2m"), [(None, 0.1), (57, 0.85), (12, 0.70)])
+        self.assertEqual(result, ["rest_12m"])
+
+        result = self.read("prior,crops", _symbols("rest_2m"), [(1, 0.50), (8, 0.45), (None, 0.1)])
+        self.assertEqual(result, ["rest_8m"])
+
+    def test_shifted_large_count_corroboration_must_meet_threshold(self) -> None:
+        result = self.read("crops", _symbols("rest_2m"), [(57, 0.01), (57, 0.80), (None, 0.1)])
+        self.assertEqual(result, ["measureRest"])
+
+        result = self.read("crops", _symbols("rest_2m"), [(57, 0.70), (57, 0.80), (None, 0.1)])
+        self.assertEqual(result, ["rest_57m"])
