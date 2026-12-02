@@ -404,46 +404,6 @@ class TestMultirestRecovery(unittest.TestCase):
             result, ["note_4", "barline", "rest_7m", "barline", "rest_7m", "barline", "note_4"]
         )
 
-    def test_dedupe_preserves_every_symbol_of_duplicate_measures(self) -> None:
-        for switches in ("restx", "restx,dedupe"):
-            with self.subTest(switches=switches):
-                symbols = _symbols("rest_1 barline rest_2m chord rest_8 barline rest_1")
-                for index, x in [(0, 475), (2, 470), (6, 476)]:
-                    symbols[index].coordinates = (x, 120)
-                result = self.read(switches, symbols, [(4, 0.94), (4, 0.89), (4, 0.96)])
-                if "dedupe" in switches:
-                    self.assertEqual(
-                        result,
-                        ["rest_4m", "barline", "rest_2m", "chord", "rest_8", "barline", "rest_1"],
-                    )
-                    self.assertIn("decision=unchanged (duplicate)", self.logs[2])
-                else:
-                    self.assertEqual(
-                        result, ["rest_4m", "barline", "rest_4m", "barline", "rest_4m"]
-                    )
-
-    def test_dedupe_requires_the_same_count_and_strictly_more_than_half_overlap(self) -> None:
-        # Full crop width is 72 page pixels. Only retained windows participate,
-        # so the rejected window at 235 cannot suppress the one at 236.
-        symbols = _symbols("rest_1 barline " * 5 + "rest_1")
-        for symbol, x in zip(symbols[::2], (200, 201, 235, 236, 276, 350), strict=True):
-            symbol.coordinates = (x, 120)
-        result = self.read("restx,dedupe", symbols, [(n, 0.9) for n in (4, 6, 4, 4, 4, 4)])
-        self.assertEqual(
-            result[::2], ["rest_4m", "rest_6m", "rest_1", "rest_4m", "rest_4m", "rest_4m"]
-        )
-
-    def test_dedupe_keeps_equal_counts_in_separate_or_missing_intervals(self) -> None:
-        # Centers 428 and 456 overlap by 44 of 72 pixels, but a barline separates them.
-        symbols = _symbols("note_4 barline rest_1 barline rest_1 barline note_4")
-        result = self.read("dedupe", symbols, [(4, 0.9)] * 2, (414, 442, 470))
-        self.assertEqual(result[2:5:2], ["rest_4m", "rest_4m"])
-
-        symbols = _symbols("rest_1 barline rest_1")
-        symbols[0].coordinates, symbols[2].coordinates = (10, 120), (15, 120)
-        result = self.read("restx,dedupe", symbols, [(4, 0.9)] * 2)
-        self.assertEqual(result[::2], ["rest_4m", "rest_4m"])
-
     def test_without_a_reader_candidates_are_logged_and_tokens_preserved(self) -> None:
         symbols = _symbols("timeSignature/4 rest_2m barline rest_1")
         original = [s.rhythm for s in symbols]

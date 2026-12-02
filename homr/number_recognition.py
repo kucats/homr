@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -567,7 +567,6 @@ def read_numbers(
             )
 
     dropped: set[int] = set()
-    kept_centers: dict[tuple[tuple[float, float], int], list[float]] = defaultdict(list)
     for rest in rests:
         symbol = symbols[rest.index]
         token = symbol.rhythm
@@ -577,23 +576,8 @@ def read_numbers(
         best = rest.best(threshold, minimum_count)
         number = best.count if best else None
         decision = "unchanged"
-        duplicate = False
-        if (
-            "dedupe" in switches
-            and rest.bounds is not None
-            and bounds_counts[rest.bounds] > 1
-            and best is not None
-            and number is not None
-        ):
-            centers = kept_centers[rest.bounds, number]
-            x = best.center[0]
-            duplicate = any(abs(x - kept) < CROP_HALF_WIDTH * lines.unit for kept in centers)
-            if not duplicate:
-                centers.append(x)
         if reader is None:
             decision = "unchanged (number model missing)"
-        elif duplicate:
-            decision = "unchanged (duplicate)"
         elif number is not None or multirest:
             if number is None:
                 eprint("Multirest without number in measure", rest.measure_no)
