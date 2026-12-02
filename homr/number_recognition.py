@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -101,6 +101,29 @@ def crop_at(gray: NDArray, x: float, lines: StaffLines) -> NDArray:
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=255,
     )
+
+
+def down_crop_lines(lines: StaffLines) -> StaffLines:
+    return StaffLines(lines.bottom + 2 * lines.unit, lines.unit)
+
+
+def crop_below_at(gray: NDArray, x: float, lines: StaffLines) -> NDArray:
+    """Move the upright digits below a rest above its staff, on crop_at's pixel grid."""
+    center = crop_at(gray, x, lines)
+    down = crop_at(gray, x, down_crop_lines(lines))
+    # In the down crop the real bottom line is at 3u. On Timp-p01 the "24"
+    # spans 1–3.25u below it. Copy 0.5–3.75u below to 3.5–0.25u above the top.
+    down_bottom = CROP_ABOVE - 2
+    start = round((down_bottom + 0.5) * CROP_PX)
+    stop = round((down_bottom + 3.75) * CROP_PX)
+    dest = round((CROP_ABOVE - 3.5) * CROP_PX)
+    crop = np.full_like(center, 255)
+    crop[dest : dest + stop - start] = down[start:stop]
+    # Include the edges of both outer lines, but no second copy of the digits.
+    staff_start = dest + stop - start
+    staff_stop = round((CROP_ABOVE + 4.5) * CROP_PX)
+    crop[staff_start:staff_stop] = center[staff_start:staff_stop]
+    return crop
 
 
 def decode_digits(probabilities: NDArray) -> tuple[int | None, float]:
@@ -372,6 +395,7 @@ class _RestCandidate:
     index: int
     bounds: tuple[float, float] | None
     content_bounds: tuple[float, float] | None
+    use_prior: bool
     x: float | None = None
     crops: list[_CountCrop] = field(default_factory=list)
 
@@ -384,7 +408,7 @@ class _RestCandidate:
             and crop.probability >= threshold
             and (
                 crop.count < SHIFTED_LARGE_COUNT
-                or crop.position not in ("down", "up")
+                or crop.position not in ("below", "down", "up")
                 or any(
                     other is not crop
                     and other.position != crop.position
@@ -410,7 +434,10 @@ def _read_rest_crops(
         if candidate.x is not None
         for name, lines in positions
     ]
-    images = [crop_at(gray, x, lines) for _, x, _, lines in jobs]
+    images = [
+        crop_below_at(gray, x, lines) if name == "below" else crop_at(gray, x, lines)
+        for _, x, name, lines in jobs
+    ]
     readings = reader.read(images)
     for (candidate, x, name, lines), image, reading in zip(jobs, images, readings, strict=True):
         y = lines.top + (CROP_HEIGHT / (2 * CROP_PX) - CROP_ABOVE) * lines.unit
@@ -503,7 +530,8 @@ def read_numbers(
         content_bounds = None
         if bounds is not None:
             content_bounds = (_content_start(symbols, measure, bounds[0], lines), bounds[1])
-        rests.append(_RestCandidate(measure_no, index, bounds, content_bounds))
+        use_prior = "prior" in switches and _is_multirest(symbols[index].rhythm)
+        rests.append(_RestCandidate(measure_no, index, bounds, content_bounds, use_prior))
 
     bounds_counts = Counter(rest.bounds for rest in rests)
     # The original reader checked uniqueness after excluding the clef/key/time signature.
@@ -522,28 +550,50 @@ def read_numbers(
 
     if reader is not None:
         _read_rest_crops(reader, gray, rests, [("center", lines)], keep_images=bool(dump_dir))
+    if reader is not None and switches.intersection({"below", "crops"}):
+        retry = [rest for rest in rests if rest.best(min_probability) is None]
+        if "below" in switches:
+            _read_rest_crops(reader, gray, retry, [("below", lines)], keep_images=bool(dump_dir))
+            retry = [
+                rest
+                for rest in retry
+                if rest.best(min_probability, 2 if rest.use_prior else 1) is None
+            ]
         if "crops" in switches:
-            retry = [rest for rest in rests if rest.best(min_probability) is None]
-            down = StaffLines(lines.bottom + 2 * lines.unit, lines.unit)
+            down = down_crop_lines(lines)
             up = StaffLines(lines.top - 2 * lines.unit, lines.unit)
             _read_rest_crops(
                 reader, gray, retry, [("down", down), ("up", up)], keep_images=bool(dump_dir)
             )
 
     dropped: set[int] = set()
+    kept_centers: dict[tuple[tuple[float, float], int], list[float]] = defaultdict(list)
     for rest in rests:
         symbol = symbols[rest.index]
         token = symbol.rhythm
         multirest = _is_multirest(token)
-        threshold = (
-            MULTIREST_PRIOR_PROBABILITY if multirest and "prior" in switches else min_probability
-        )
-        minimum_count = 2 if multirest and "prior" in switches else 1
+        threshold = MULTIREST_PRIOR_PROBABILITY if rest.use_prior else min_probability
+        minimum_count = 2 if rest.use_prior else 1
         best = rest.best(threshold, minimum_count)
         number = best.count if best else None
         decision = "unchanged"
+        duplicate = False
+        if (
+            "dedupe" in switches
+            and rest.bounds is not None
+            and bounds_counts[rest.bounds] > 1
+            and best is not None
+            and number is not None
+        ):
+            centers = kept_centers[rest.bounds, number]
+            x = best.center[0]
+            duplicate = any(abs(x - kept) < CROP_HALF_WIDTH * lines.unit for kept in centers)
+            if not duplicate:
+                centers.append(x)
         if reader is None:
             decision = "unchanged (number model missing)"
+        elif duplicate:
+            decision = "unchanged (duplicate)"
         elif number is not None or multirest:
             if number is None:
                 eprint("Multirest without number in measure", rest.measure_no)

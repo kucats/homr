@@ -20,9 +20,11 @@ from homr.number_recognition import (
     CROP_WIDTH,
     DIGIT_CLASSES,
     Reading,
+    StaffLines,
     _full_measure_rest,
     _measures,
     crop_at,
+    crop_below_at,
     decode_digits,
     measure_intervals,
     read_numbers,
@@ -141,6 +143,22 @@ class TestNumberRecognition(unittest.TestCase):
         with mock.patch("homr.number_recognition._get_reader", return_value=reader):
             result = read_numbers(_staff_image([959]), symbols, _staff([959]))
         self.assertEqual(result[1].rhythm, "timeSignature3/4")
+
+    def test_below_crop_transplants_upright_pixels_and_preserves_the_staff(self) -> None:
+        # With one staff space = 8 px the warp is an integer translation. The
+        # left half is off-page and the donor band runs off the bottom as well.
+        lines = StaffLines(40, 8)
+        gray = np.full((96, 40), 255, np.uint8)
+        gray[:36] = 75  # text above the staff must disappear
+        gray[40:73:8] = 90
+        gray[54:59, 3:20] = 0  # the rest bar
+        gray[76:] = np.arange(20, dtype=np.uint8)[:, None] + np.arange(40, dtype=np.uint8)
+        below = crop_below_at(gray, 0, lines)
+        center = crop_at(gray, 0, lines)
+        expected = np.full_like(center, 255)
+        expected[12:32, 24:] = gray[76:96, :24]
+        expected[38:76] = center[38:76]
+        np.testing.assert_array_equal(below, expected)
 
     def test_multirest_without_number_lasts_one_measure(self) -> None:
         symbols = _symbols("clef_G2 rest_4m barline note_4 note_4 barline")
@@ -292,6 +310,47 @@ class TestMultirestRecovery(unittest.TestCase):
         self.assertEqual(len(self.logs), 3)
         self.assertIn("decision=rest_24m (center)", self.logs[0])
 
+    def test_below_retries_before_down_and_preserves_successful_centers(self) -> None:
+        symbols = _symbols("rest_1 barline rest_1 barline rest_1")
+        counts = [(6, 0.9), (None, 1), (None, 1), (24, 0.8), (None, 1), (12, 0.7), (None, 1)]
+        result = self.read("crops,below", symbols, counts, (300, 600))
+        self.assertEqual(result[::2], ["rest_6m", "rest_24m", "rest_12m"])
+        self.assertEqual([len(batch) for batch in self.batches], [0, 3, 2, 2])
+        self.assertIn("decision=rest_24m (below)", self.logs[1])
+        self.assertIn("decision=rest_12m (down)", self.logs[2])
+
+    def test_below_alone_uses_the_prior(self) -> None:
+        self.assertEqual(
+            self.read("below,prior", _symbols("rest_2m"), [(None, 1), (12, 0.4)]),
+            ["rest_12m"],
+        )
+
+    def test_reader_receives_below_staff_ink_above_the_original_staff(self) -> None:
+        image = _staff_image([])
+        image[160:182, 487:513] = 0
+        reader = mock.Mock()
+        reader.read.side_effect = [
+            [],
+            [Reading(None, None, None, 0, 1)],
+            [Reading(None, None, 24, 0, 1)],
+        ]
+        with (
+            mock.patch.dict(os.environ, HOMR_MULTIREST_RECOVERY="below"),
+            mock.patch("homr.number_recognition._get_reader", return_value=reader),
+        ):
+            result = read_numbers(image, _symbols("rest_1"), _staff([]))
+        self.assertEqual(result[0].rhythm, "rest_24m")
+        center, below = [call.args[0][0] for call in reader.read.call_args_list[1:]]
+        self.assertEqual(center[20, 24], 255)
+        self.assertEqual(below[20, 24], 0)
+        np.testing.assert_array_equal(below[40:73], center[40:73])
+
+    def test_below_one_cannot_block_a_valid_down_read_with_prior(self) -> None:
+        result = self.read(
+            "below,crops,prior", _symbols("rest_2m"), [(None, 1), (1, 0.99), (12, 0.7), (None, 1)]
+        )
+        self.assertEqual(result, ["rest_12m"])
+
     def test_restx_reads_shared_bounds_at_each_rests_own_x(self) -> None:
         symbols = _symbols("rest_2m barline rest_2m")
         symbols[0].coordinates = (200.0, 120.0)
@@ -344,6 +403,46 @@ class TestMultirestRecovery(unittest.TestCase):
         self.assertEqual(
             result, ["note_4", "barline", "rest_7m", "barline", "rest_7m", "barline", "note_4"]
         )
+
+    def test_dedupe_preserves_every_symbol_of_duplicate_measures(self) -> None:
+        for switches in ("restx", "restx,dedupe"):
+            with self.subTest(switches=switches):
+                symbols = _symbols("rest_1 barline rest_2m chord rest_8 barline rest_1")
+                for index, x in [(0, 475), (2, 470), (6, 476)]:
+                    symbols[index].coordinates = (x, 120)
+                result = self.read(switches, symbols, [(4, 0.94), (4, 0.89), (4, 0.96)])
+                if "dedupe" in switches:
+                    self.assertEqual(
+                        result,
+                        ["rest_4m", "barline", "rest_2m", "chord", "rest_8", "barline", "rest_1"],
+                    )
+                    self.assertIn("decision=unchanged (duplicate)", self.logs[2])
+                else:
+                    self.assertEqual(
+                        result, ["rest_4m", "barline", "rest_4m", "barline", "rest_4m"]
+                    )
+
+    def test_dedupe_requires_the_same_count_and_strictly_more_than_half_overlap(self) -> None:
+        # Full crop width is 72 page pixels. Only retained windows participate,
+        # so the rejected window at 235 cannot suppress the one at 236.
+        symbols = _symbols("rest_1 barline " * 5 + "rest_1")
+        for symbol, x in zip(symbols[::2], (200, 201, 235, 236, 276, 350), strict=True):
+            symbol.coordinates = (x, 120)
+        result = self.read("restx,dedupe", symbols, [(n, 0.9) for n in (4, 6, 4, 4, 4, 4)])
+        self.assertEqual(
+            result[::2], ["rest_4m", "rest_6m", "rest_1", "rest_4m", "rest_4m", "rest_4m"]
+        )
+
+    def test_dedupe_keeps_equal_counts_in_separate_or_missing_intervals(self) -> None:
+        # Centers 428 and 456 overlap by 44 of 72 pixels, but a barline separates them.
+        symbols = _symbols("note_4 barline rest_1 barline rest_1 barline note_4")
+        result = self.read("dedupe", symbols, [(4, 0.9)] * 2, (414, 442, 470))
+        self.assertEqual(result[2:5:2], ["rest_4m", "rest_4m"])
+
+        symbols = _symbols("rest_1 barline rest_1")
+        symbols[0].coordinates, symbols[2].coordinates = (10, 120), (15, 120)
+        result = self.read("restx,dedupe", symbols, [(4, 0.9)] * 2)
+        self.assertEqual(result[::2], ["rest_4m", "rest_4m"])
 
     def test_without_a_reader_candidates_are_logged_and_tokens_preserved(self) -> None:
         symbols = _symbols("timeSignature/4 rest_2m barline rest_1")
