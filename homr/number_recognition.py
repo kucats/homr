@@ -5,12 +5,14 @@ rest. A small CNN reads a crop of the staff around the symbol: the numerator and
 denominator of a time signature, and the number above a multi-measure rest.
 """
 
+import json
 import logging
 import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -355,6 +357,7 @@ class _CountCrop:
     center: tuple[float, float]
     count: int | None
     probability: float
+    image: NDArray | None = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
         return (
@@ -399,6 +402,7 @@ def _read_rest_crops(
     gray: NDArray,
     candidates: list[_RestCandidate],
     positions: list[tuple[str, StaffLines]],
+    keep_images: bool,
 ) -> None:
     jobs = [
         (candidate, candidate.x, name, lines)
@@ -406,13 +410,61 @@ def _read_rest_crops(
         if candidate.x is not None
         for name, lines in positions
     ]
-    readings = reader.read([crop_at(gray, x, lines) for _, x, _, lines in jobs])
-    for (candidate, x, name, lines), reading in zip(jobs, readings, strict=True):
+    images = [crop_at(gray, x, lines) for _, x, _, lines in jobs]
+    readings = reader.read(images)
+    for (candidate, x, name, lines), image, reading in zip(jobs, images, readings, strict=True):
         y = lines.top + (CROP_HEIGHT / (2 * CROP_PX) - CROP_ABOVE) * lines.unit
-        candidate.crops.append(_CountCrop(name, (x, y), reading.count, reading.probability_count))
+        candidate.crops.append(
+            _CountCrop(
+                name,
+                (x, y),
+                reading.count,
+                reading.probability_count,
+                image if keep_images else None,
+            )
+        )
 
 
-def read_numbers(gray: NDArray, symbols: list[EncodedSymbol], staff: Staff) -> list[EncodedSymbol]:
+def _dump_candidate(
+    directory: Path, page: str, staff_index: int, rest: _RestCandidate, token: str, decision: str
+) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    crops = []
+    for crop in rest.crops:
+        assert crop.image is not None  # noqa: S101
+        count = crop.count if crop.count is not None else "none"
+        prefix = f"{page}_{staff_index}_{rest.measure_no}"
+        filename = f"{prefix}_{crop.position}_{count}_{crop.probability:.6f}.png"
+        if not cv2.imwrite(str(directory / filename), crop.image):
+            raise OSError(f"Could not write multirest crop {directory / filename}")
+        crops.append({
+            "position": crop.position,
+            "center": crop.center,
+            "count": crop.count,
+            "probability": crop.probability,
+            "file": filename,
+        })
+    record = {
+        "page": page,
+        "staff": staff_index,
+        "measure": rest.measure_no,
+        "bounds": list(map(float, rest.bounds)) if rest.bounds is not None else None,
+        "token": token,
+        "decision": decision,
+        "crops": crops,
+    }
+    with (directory / "candidates.jsonl").open("a", encoding="utf-8") as manifest:
+        manifest.write(json.dumps(record) + "\n")
+
+
+def read_numbers(
+    gray: NDArray,
+    symbols: list[EncodedSymbol],
+    staff: Staff,
+    *,
+    page_path: str = "page",
+    staff_index: int = 0,
+) -> list[EncodedSymbol]:
     """
     Adds the numerator to time signatures, e.g. timeSignature/4 becomes timeSignature3/4,
     and turns a rest with a number above it into a multi-measure rest, e.g. rest_14m.
@@ -426,7 +478,8 @@ def read_numbers(gray: NDArray, symbols: list[EncodedSymbol], staff: Staff) -> l
         return symbols
     reader = _get_reader()
     switches = {s.strip() for s in os.getenv("HOMR_MULTIREST_RECOVERY", "").split(",") if s.strip()}
-    if reader is None and not switches:
+    dump_dir = os.getenv("HOMR_MULTIREST_DUMP")
+    if reader is None and not switches and not dump_dir:
         return symbols
     if reader is not None:
         _read_time_signatures(gray, lines, symbols, reader)
@@ -468,12 +521,14 @@ def read_numbers(gray: NDArray, symbols: list[EncodedSymbol], staff: Staff) -> l
                 rest.x = x
 
     if reader is not None:
-        _read_rest_crops(reader, gray, rests, [("center", lines)])
+        _read_rest_crops(reader, gray, rests, [("center", lines)], keep_images=bool(dump_dir))
         if "crops" in switches:
             retry = [rest for rest in rests if rest.best(min_probability) is None]
             down = StaffLines(lines.bottom + 2 * lines.unit, lines.unit)
             up = StaffLines(lines.top - 2 * lines.unit, lines.unit)
-            _read_rest_crops(reader, gray, retry, [("down", down), ("up", up)])
+            _read_rest_crops(
+                reader, gray, retry, [("down", down), ("up", up)], keep_images=bool(dump_dir)
+            )
 
     dropped: set[int] = set()
     for rest in rests:
@@ -506,6 +561,10 @@ def read_numbers(gray: NDArray, symbols: list[EncodedSymbol], staff: Staff) -> l
                 symbol.rhythm = f"rest_{number}m"
             source = best.position if best else "one-bar fallback"
             decision = f"{symbol.rhythm} ({source})"
+        if dump_dir:
+            _dump_candidate(
+                Path(dump_dir), Path(page_path).stem, staff_index, rest, token, decision
+            )
         crops = ", ".join(str(crop) for crop in rest.crops)
         message = (
             f"multirest-candidate measure={rest.measure_no} token={token} bounds={rest.bounds}"

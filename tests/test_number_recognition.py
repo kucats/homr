@@ -1,10 +1,13 @@
 # ruff: noqa: S101
 
 import io
+import json
 import os
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stderr
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import cv2
@@ -62,7 +65,7 @@ def _reader(reading: Reading) -> mock.Mock:
     return reader
 
 
-@mock.patch.dict(os.environ, HOMR_MULTIREST_RECOVERY="")
+@mock.patch.dict(os.environ, HOMR_MULTIREST_RECOVERY="", HOMR_MULTIREST_DUMP="")
 class TestNumberRecognition(unittest.TestCase):
     def test_staff_lines(self) -> None:
         lines = staff_lines(_staff([]), 256)
@@ -162,6 +165,7 @@ class TestNumberRecognition(unittest.TestCase):
         self.assertEqual(read([200, 300])[1:4:2], ["rest_1", "rest_1"])
 
 
+@mock.patch.dict(os.environ, HOMR_MULTIREST_DUMP="")
 class TestMultirestRecovery(unittest.TestCase):
     def read(
         self,
@@ -189,11 +193,67 @@ class TestMultirestRecovery(unittest.TestCase):
                 os.environ.pop("HOMR_MULTIREST_RECOVERY", None)
             else:
                 os.environ["HOMR_MULTIREST_RECOVERY"] = switches
-            output = read_numbers(_staff_image(list(barlines)), symbols, _staff(list(barlines)))
-        # Transplant crops are submitted in their own batch.
+            output = read_numbers(
+                _staff_image(list(barlines)),
+                symbols,
+                _staff(list(barlines)),
+                page_path="pages/library__p03.jpg",
+                staff_index=5,
+            )
+        self.batches = [call.args[0] for call in reader.read.call_args_list]
         self.centers = [(call.args[1], call.args[2].top) for call in crop.call_args_list]
         self.logs = [line for line in log.getvalue().splitlines() if "multirest-candidate" in line]
         return [s.rhythm for s in output]
+
+    def test_dump_preserves_reads_and_writes_the_exact_crops(self) -> None:
+        def run() -> list[str]:
+            symbols = _symbols("rest_1 barline rest_2m barline rest_2m")
+            symbols[0].coordinates = (200, 120)
+            symbols[2].coordinates = (350, 120)
+            return self.read(
+                "crops,restx,prior", symbols, [(4, 0.9), (None, 0.8), (5, 0.7), (15, 0.4)]
+            )
+
+        with mock.patch("homr.number_recognition._dump_candidate") as dump:
+            os.environ.pop("HOMR_MULTIREST_DUMP")
+            baseline = run()
+            dump.assert_not_called()
+        batches, logs = self.batches, self.logs
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "dump"
+            os.environ["HOMR_MULTIREST_DUMP"] = str(directory)
+            self.assertEqual(run(), baseline)
+            self.assertEqual(self.logs, logs)
+            for before, after in zip(batches, self.batches, strict=True):
+                np.testing.assert_array_equal(before, after)
+            records = [
+                json.loads(line)
+                for line in (directory / "candidates.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual([r["measure"] for r in records], [0, 1, 2])
+            self.assertEqual([r["token"] for r in records], ["rest_1", "rest_2m", "rest_2m"])
+            self.assertEqual(
+                [r["decision"] for r in records],
+                ["rest_4m (center)", "rest_5m (down)", "measureRest (one-bar fallback)"],
+            )
+            self.assertIsNotNone(records[0]["bounds"])
+            self.assertEqual(records[0]["bounds"], records[1]["bounds"])
+            self.assertIsNone(records[2]["bounds"])
+            self.assertEqual(records[2]["crops"], [])
+            self.assertTrue(all((r["page"], r["staff"]) == ("library__p03", 5) for r in records))
+            self.assertEqual([len(r["crops"]) for r in records], [1, 3, 0])
+            filenames = [
+                "library__p03_5_0_center_4_0.900000.png",
+                "library__p03_5_1_center_none_0.800000.png",
+                "library__p03_5_1_down_5_0.700000.png",
+                "library__p03_5_1_up_15_0.400000.png",
+            ]
+            crops = [crop for record in records for crop in record["crops"]]
+            self.assertEqual([crop["file"] for crop in crops], filenames)
+            self.assertCountEqual([path.name for path in directory.glob("*.png")], filenames)
+            for filename, image in zip(filenames, [*batches[1], *batches[2]], strict=True):
+                saved = cv2.imread(str(directory / filename), cv2.IMREAD_UNCHANGED)
+                np.testing.assert_array_equal(saved, image)
 
     def test_empty_and_unset_keep_the_one_bar_fallback(self) -> None:
         for switches in (None, ""):

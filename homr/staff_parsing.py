@@ -242,7 +242,9 @@ def parse_staff_image(
     )
     eprint("Running TrOmr inference on staff image", index)
     result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
-    result = read_numbers(staff_image, result, transformed_staff)
+    result = read_numbers(
+        staff_image, result, transformed_staff, page_path=debug.filename, staff_index=index
+    )
     for symbol in result:
         center = _get_symbol_center(symbol)
         if center is not None:
