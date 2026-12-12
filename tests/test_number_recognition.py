@@ -1,11 +1,9 @@
 # ruff: noqa: S101
 
-import io
 import json
 import os
 import unittest
 from collections.abc import Sequence
-from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -200,12 +198,11 @@ class TestMultirestRecovery(unittest.TestCase):
             return [next(results) for _ in crops]
 
         reader.read.side_effect = read_crops
-        log = io.StringIO()
         with (
             mock.patch.dict(os.environ),
             mock.patch("homr.number_recognition._get_reader", return_value=reader),
             mock.patch("homr.number_recognition.crop_at", wraps=crop_at) as crop,
-            redirect_stderr(log),
+            mock.patch("homr.number_recognition.eprint") as diagnostic,
         ):
             if switches is None:
                 os.environ.pop("HOMR_MULTIREST_RECOVERY", None)
@@ -220,7 +217,13 @@ class TestMultirestRecovery(unittest.TestCase):
             )
         self.batches = [call.args[0] for call in reader.read.call_args_list]
         self.centers = [(call.args[1], call.args[2].top) for call in crop.call_args_list]
-        self.logs = [line for line in log.getvalue().splitlines() if "multirest-candidate" in line]
+        # Debug logging runs even without recovery. Check only the opt-in diagnostics,
+        # independently of how the test runner redirects stderr around logging calls.
+        self.logs = [
+            call.args[0]
+            for call in diagnostic.call_args_list
+            if call.args and str(call.args[0]).startswith("multirest-candidate")
+        ]
         return [s.rhythm for s in output]
 
     def test_dump_preserves_reads_and_writes_the_exact_crops(self) -> None:
@@ -404,18 +407,18 @@ class TestMultirestRecovery(unittest.TestCase):
             result, ["note_4", "barline", "rest_7m", "barline", "rest_7m", "barline", "note_4"]
         )
 
-    def test_without_a_reader_candidates_are_logged_and_tokens_preserved(self) -> None:
+    def test_without_a_reader_default_preserves_tokens_silently(self) -> None:
         symbols = _symbols("timeSignature/4 rest_2m barline rest_1")
         original = [s.rhythm for s in symbols]
         symbols[0].coordinates = (100, 124)
-        log = io.StringIO()
         with (
+            mock.patch.dict(os.environ, HOMR_MULTIREST_RECOVERY=""),
             mock.patch("homr.number_recognition._get_reader", return_value=None),
-            redirect_stderr(log),
+            mock.patch("homr.number_recognition.eprint") as diagnostic,
         ):
             output = read_numbers(_staff_image([500]), symbols, _staff([500]))
         self.assertEqual([s.rhythm for s in output], original)
-        self.assertEqual(log.getvalue(), "")
+        diagnostic.assert_not_called()
 
     def test_prior_accepts_one_weak_read_and_requires_count_at_least_two(self) -> None:
         result = self.read("prior", _symbols("rest_2m"), [(24, 0.4)])
